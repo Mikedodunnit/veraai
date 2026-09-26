@@ -1,0 +1,8 @@
+.env
+*.env
+bot/venv/
+venv/
+__pycache__/
+*.pyc
+.DS_Store
+judge_output.txt
