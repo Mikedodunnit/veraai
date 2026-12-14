@@ -1,48 +1,77 @@
 import datetime
-from fastapi import HTTPException
-from models import ContextRequest, ContextResponse
+import glob
+import json
+import os
+from typing import Any, Dict, Optional
+
+SCOPES = ("category", "merchant", "customer", "trigger")
+
 
 class StateManager:
+    """In-memory context store, idempotent by (scope, context_id, version).
+
+    A read-only `seed` layer (the starter dataset, if present on disk) is used
+    as a fallback when the judge has not pushed a record yet. Seeds are not
+    counted in /healthz and are always overridden by pushed contexts.
+    """
+
     def __init__(self):
-        # Maps context_id -> { "version": int, "payload": dict, "scope": str }
-        self.contexts = {}
-        # Count by scope
-        self.scope_counts = {
-            "category": 0,
-            "merchant": 0,
-            "customer": 0,
-            "trigger": 0
-        }
-        
-        # Track active conversations for deduplication and context
-        self.conversations = {}
+        self.contexts: Dict[tuple, Dict[str, Any]] = {}
+        self.seed: Dict[tuple, Dict[str, Any]] = {}
+        self._load_seed()
 
-    def push_context(self, req: ContextRequest) -> ContextResponse:
-        current = self.contexts.get(req.context_id)
-        if current:
-            if req.version == current["version"]:
-                raise HTTPException(status_code=409, detail="stale_version")
-            if req.version < current["version"]:
-                # The prompt says: "Re-pushing exact version returns 409 Conflict. Bumping version overwrites atomically."
-                # We'll also reject older versions.
-                raise HTTPException(status_code=409, detail="stale_version")
-        else:
-            self.scope_counts[req.scope] += 1
+    # ---- seed -----------------------------------------------------------
+    def _load_seed(self):
+        here = os.path.dirname(os.path.abspath(__file__))
+        for base in (os.path.join(here, "..", "expanded"), os.path.join(here, "expanded")):
+            if not os.path.isdir(base):
+                continue
+            for scope, folder, idkey in (("merchant", "merchants", "merchant_id"), ("customer", "customers", "customer_id"),
+                                         ("trigger", "triggers", "id")):
+                for f in glob.glob(os.path.join(base, folder, "*.json")):
+                    try:
+                        d = json.load(open(f))
+                        self.seed[(scope, d[idkey])] = d
+                    except Exception:
+                        pass
+            for f in glob.glob(os.path.join(base, "categories", "*.json")):
+                try:
+                    d = json.load(open(f))
+                    self.seed[("category", d["slug"])] = d
+                except Exception:
+                    pass
+            break
 
-        self.contexts[req.context_id] = {
-            "version": req.version,
-            "payload": req.payload,
-            "scope": req.scope
-        }
+    # ---- push -----------------------------------------------------------
+    def push(self, scope: str, context_id: str, version: int, payload: Dict[str, Any]):
+        """Returns (status_code, body)."""
+        if scope not in SCOPES:
+            return 400, {"accepted": False, "reason": "invalid_scope", "details": f"scope must be one of {list(SCOPES)}"}
+        key = (scope, context_id)
+        cur = self.contexts.get(key)
+        if cur and version == cur["version"]:  # idempotent re-post: no-op
+            return 200, {"accepted": True, "ack_id": f"ack_{context_id}_v{version}", "stored_at": cur.get("stored_at", ""), "noop": True}
+        if cur and version < cur["version"]:
+            return 409, {"accepted": False, "reason": "stale_version", "current_version": cur["version"]}
+        stored = datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+        self.contexts[key] = {"version": version, "payload": payload, "stored_at": stored}
+        return 200, {"accepted": True, "ack_id": f"ack_{context_id}_v{version}", "stored_at": stored}
 
-        now_str = datetime.datetime.utcnow().isoformat() + "Z"
-        return ContextResponse(
-            accepted=True,
-            ack_id=f"ack_{req.context_id}_v{req.version}",
-            stored_at=now_str
-        )
-    
-    def get_context(self, context_id: str):
-        return self.contexts.get(context_id, {}).get("payload")
+    # ---- read -----------------------------------------------------------
+    def get(self, scope: str, context_id: Optional[str]) -> Optional[Dict[str, Any]]:
+        if not context_id:
+            return None
+        cur = self.contexts.get((scope, context_id))
+        if cur:
+            return cur["payload"]
+        return self.seed.get((scope, context_id))
+
+    @property
+    def scope_counts(self) -> Dict[str, int]:
+        counts = {s: 0 for s in SCOPES}
+        for (scope, _) in self.contexts:
+            counts[scope] += 1
+        return counts
+
 
 state = StateManager()
